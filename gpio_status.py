@@ -1,13 +1,17 @@
-import smbus
-import time
 
-# I2C configuration
-bus = smbus.SMBus(1)
+import time
+from smbus2 import SMBus
+from gpiozero import Button
+
+bus = SMBus(1)
 
 MODULES = {
     "MCP1": 0x27,
     "MCP2": 0x26
 }
+
+# Raspberry Pi BCM GPIO pin numbers
+PI_GPIO_PINS = [19, 26, 14, 15, 18]
 
 # MCP23017 registers
 IODIRA = 0x00
@@ -26,13 +30,27 @@ button_states = {}
 previous_inputs = {}
 last_change_time = {}
 
+# Initialize Raspberry Pi GPIO buttons
+gpio_buttons = {}
+
+for pin in PI_GPIO_PINS:
+    name = f"GPIO{pin}"
+
+    gpio_buttons[name] = Button(
+        pin,
+        pull_up=True,
+        bounce_time=DEBOUNCE_TIME
+    )
+
+    button_states[name] = False
+    previous_inputs[name] = 1
+    last_change_time[name] = time.monotonic()
+
 
 def setup_module(address):
-    # Configure all 16 pins as inputs
     bus.write_byte_data(address, IODIRA, 0xFF)
     bus.write_byte_data(address, IODIRB, 0xFF)
 
-    # Enable internal pull-up resistors
     bus.write_byte_data(address, GPPUA, 0xFF)
     bus.write_byte_data(address, GPPUB, 0xFF)
 
@@ -45,7 +63,6 @@ def read_module(address):
 
 
 def initialize_buttons():
-    # Initialize every button as OFF
     for module, address in MODULES.items():
         gpio_a, gpio_b = read_module(address)
 
@@ -53,12 +70,8 @@ def initialize_buttons():
             for pin in range(8):
                 name = f"{module}_{port}{pin}"
 
-                # Electrical input state: 1 = released, 0 = pressed
                 previous_inputs[name] = (value >> pin) & 1
-
-                # Logical toggle state
                 button_states[name] = False
-
                 last_change_time[name] = time.monotonic()
 
 
@@ -70,7 +83,6 @@ def update_button(name, current_input):
         previous_inputs[name] = current_input
         return
 
-    # Detect a stable LOW (pressed) transition
     if current_input == 0:
         if now - last_change_time[name] >= DEBOUNCE_TIME:
             if not button_states.get(f"{name}_pressed", False):
@@ -78,15 +90,23 @@ def update_button(name, current_input):
                 button_states[f"{name}_pressed"] = True
 
     else:
-        # Button released; allow another press
         button_states[f"{name}_pressed"] = False
 
 
+def update_pi_gpio():
+    for name, button in gpio_buttons.items():
+
+        # Button.is_pressed is True when GPIO is LOW
+        current_input = 0 if button.is_pressed else 1
+
+        update_button(name, current_input)
+
+
 def print_pins():
-    print("\033[H\033[J", end="")  # Clear terminal
+    print("\033[H\033[J", end="")
 
     print("=" * 45)
-    print("          MCP23017 BUTTON STATUS")
+    print("          BUTTON STATUS")
     print("=" * 45)
 
     for module, address in MODULES.items():
@@ -103,15 +123,22 @@ def print_pins():
                 update_button(name, current_input)
 
                 status = "ON " if button_states[name] else "OFF"
+                print(f"{name}: {status}")
 
-                print(f"{port}{pin}: {status}")
+    print("\nRaspberry Pi GPIO")
+    print("-" * 35)
+
+    update_pi_gpio()
+
+    for name in gpio_buttons:
+        status = "ON " if button_states[name] else "OFF"
+        print(f"{name}: {status}")
 
 
-# Initialize both modules
+# Initialize both MCP23017 modules
 for address in MODULES.values():
     setup_module(address)
 
-# Initialize button tracking
 initialize_buttons()
 
 try:
@@ -124,3 +151,6 @@ except KeyboardInterrupt:
 
 finally:
     bus.close()
+
+    for button in gpio_buttons.values():
+        button.close()

@@ -6,8 +6,8 @@ from pathlib import Path
 import numpy as np
 import sounddevice as sd
 import soundfile as sf
-from smbus import SMBus
-
+from smbus2 import SMBus
+from gpiozero import Button
 
 # ============================================================
 # CONFIGURATION
@@ -23,7 +23,7 @@ MODULES = {
     "MCP2": 0x26,
 }
 
-HEADPHONE_DEVICE = 1
+HEADPHONE_DEVICE = 0
 
 BLOCK_SIZE = 2048
 CHANNELS = 2
@@ -43,15 +43,26 @@ BUTTON_MAP = {}
 
 # MCP1: GPA = drums, GPB = bass
 for pin in range(8):
-    BUTTON_MAP[(0x27, 0x12, pin)] = f"drum.1.{pin + 1}.wav"
-    BUTTON_MAP[(0x27, 0x13, pin)] = f"bass.1.{pin + 1}.wav"
+    BUTTON_MAP[(0x26, 0x12, pin)] = f"drum.1.{pin + 1}.wav"
+    BUTTON_MAP[(0x26, 0x13, pin)] = f"bass.1.{pin + 1}.wav"
 
 # MCP2: GPA = sounds 1-8, GPB = sounds 9-16
 for pin in range(8):
-    BUTTON_MAP[(0x26, 0x12, pin)] = f"sounds.1.{pin + 1}.wav"
-    BUTTON_MAP[(0x26, 0x13, pin)] = f"sounds.1.{pin + 9}.wav"
+    BUTTON_MAP[(0x27, 0x12, pin)] = f"sounds.1.{pin + 1}.wav"
+    BUTTON_MAP[(0x27, 0x13, pin)] = f"sounds.1.{pin + 9}.wav"
 
+# Raspberry Pi GPIO: additional drums 9-10
+GPIO_BUTTON_MAP = {
+    14: "bass.1.9.wav",
+    15: "bass.1.10.wav",
+    19: "drum.1.9.wav",
+    26: "drum.1.10.wav",
+}
 
+gpio_buttons = {
+    pin: Button(pin, pull_up=True, bounce_time=DEBOUNCE_TIME)
+    for pin in GPIO_BUTTON_MAP
+}
 # ============================================================
 # LOAD SAMPLES
 # ============================================================
@@ -63,7 +74,7 @@ SAMPLE_LENGTH = None
 
 print("Loading samples...")
 
-for filename in BUTTON_MAP.values():
+for filename in list(BUTTON_MAP.values()) + list(GPIO_BUTTON_MAP.values()):
 
     if filename in tracks:
         continue
@@ -113,6 +124,22 @@ print(f"Loaded {len(tracks)} samples")
 print(f"Sample rate: {SAMPLE_RATE} Hz")
 print(f"Sample duration: {SAMPLE_LENGTH / SAMPLE_RATE:.3f} seconds")
 
+# ============================================================
+# TRACK SELECTION LIMITS
+# ============================================================
+
+CATEGORY_LIMITS = {
+    "drum": 1,
+    "bass": 1,
+    "sounds": 3,
+}
+
+# Tracks ordered from oldest selection to newest selection
+selected_order = []
+
+
+def get_category(filename):
+    return filename.split(".")[0]
 
 # ============================================================
 # AUDIO ENGINE STATE
@@ -195,13 +222,13 @@ def audio_callback(outdata, frames, time_info, status):
 
                 for track in tracks.values():
 
-                    # All enabled tracks start together
+                    # Apply all selection changes at the boundary
                     track["playing"] = track["on"]
 
                     if track["playing"]:
                         any_playing = True
 
-                # Stop the shared loop if everything is OFF
+                # Stop if nothing is selected
                 if not any_playing:
                     loop_running = False
 
@@ -215,34 +242,79 @@ def audio_callback(outdata, frames, time_info, status):
 # ============================================================
 # BUTTON HANDLING
 # ============================================================
+# ============================================================
+# BUTTON HANDLING
+# ============================================================
 
 def toggle_track(filename):
 
     global loop_position
     global loop_running
 
+    evicted_track = None
+
     with audio_lock:
 
         track = tracks[filename]
 
-        track["on"] = not track["on"]
+        category = get_category(filename)
 
-        # If the audio engine is idle, start immediately
-        if track["on"] and not loop_running:
+        # ----------------------------------------------------
+        # TURN OFF AN ALREADY SELECTED TRACK
+        # ----------------------------------------------------
 
-            loop_position = 0
-            loop_running = True
+        if track["on"]:
 
-            # Start all currently enabled tracks
-            for t in tracks.values():
-                t["playing"] = t["on"]
+            track["on"] = False
 
-        # If the engine is already running:
-        # Newly enabled tracks wait for the next boundary.
-        #
-        # Disabled tracks finish their current cycle.
+            if filename in selected_order:
+                selected_order.remove(filename)
 
-        enabled = track["on"]
+            enabled = False
+
+        # ----------------------------------------------------
+        # TURN ON A NEW TRACK
+        # ----------------------------------------------------
+
+        else:
+
+            # Find currently selected tracks in this category
+            category_tracks = [
+                name for name in selected_order
+                if get_category(name) == category
+            ]
+
+            # Enforce category limit
+            if len(category_tracks) >= CATEGORY_LIMITS[category]:
+
+                # Remove the oldest selected track
+                evicted_track = category_tracks[0]
+
+                tracks[evicted_track]["on"] = False
+                selected_order.remove(evicted_track)
+
+            # Enable the newly selected track
+            track["on"] = True
+            selected_order.append(filename)
+
+            enabled = True
+
+            # Start audio engine if idle
+            if not loop_running:
+
+                loop_position = 0
+                loop_running = True
+
+                # Start all currently selected tracks
+                for t in tracks.values():
+                    t["playing"] = t["on"]
+
+    # --------------------------------------------------------
+    # STATUS MESSAGES
+    # --------------------------------------------------------
+
+    if evicted_track:
+        print(f"Removed oldest track: {evicted_track}")
 
     print(
         f"{filename}: {'ON' if enabled else 'OFF'}"
@@ -393,6 +465,7 @@ def print_status():
 # ============================================================
 # MAIN
 # ============================================================
+gpio_states = {pin: False for pin in GPIO_BUTTON_MAP}
 
 def main():
 
@@ -420,6 +493,14 @@ def main():
             while True:
 
                 poll_buttons()
+                for pin, button in gpio_buttons.items():
+                    if button.is_pressed:
+                        filename = GPIO_BUTTON_MAP[pin]
+                        if not gpio_states[pin]:
+                            gpio_states[pin] = True
+                            toggle_track(filename)
+                    else:
+                        gpio_states[pin] = False
 
                 now = time.monotonic()
 
